@@ -60,3 +60,5 @@ The first implementation deliberately starts with XDP plus the Go loader, then t
 make bpf
 go test ./...
 ```
+
+**Licensed under the Apache License, Version 2.0.**
