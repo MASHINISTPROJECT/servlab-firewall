@@ -1,0 +1,22 @@
+# Local configuration and runtime state
+/config.yaml
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.log
+*.pid
+
+# Build outputs
+/build/
+/firewall
+*.o
+
+# Go tooling output
+/coverage.out
+*.test
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store

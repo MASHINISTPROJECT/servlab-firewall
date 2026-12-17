@@ -1,0 +1,6 @@
+interface: eth0
+api_addr: 127.0.0.1:8080
+database: ./servlab-firewall.db
+bpf_object: ./build/firewall_xdp.o
+bpffs_path: /sys/fs/bpf/servlab-firewall
+pid_file: /run/servlab-firewall.pid
