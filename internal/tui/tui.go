@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -55,13 +57,43 @@ type resultMsg struct {
 }
 
 func Run(apiAddr string) error {
-	base := strings.TrimRight(apiAddr, "/")
-	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-		base = "http://" + base
+	base, err := localAPIBase(apiAddr)
+	if err != nil {
+		return err
 	}
 	m := model{base: base, client: &http.Client{Timeout: 4 * time.Second}, loading: true}
-	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	_, err = tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
+}
+
+func localAPIBase(addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", fmt.Errorf("api_addr is empty")
+	}
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("TUI API scheme must be http or https")
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	ip := net.ParseIP(host)
+	if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return "", fmt.Errorf("TUI only connects to the local API; api_addr host %q is not loopback", host)
+	}
+	if port == "" {
+		return "", fmt.Errorf("api_addr must include a port")
+	}
+	return u.Scheme + "://" + net.JoinHostPort(host, port), nil
 }
 
 func (m model) Init() tea.Cmd { return m.refresh() }
@@ -441,6 +473,7 @@ func (m model) request(method, path string, body io.Reader, out any) error {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set("X-ServLab-Local-TUI", "1")
 	resp, err := m.client.Do(req)
 	if err != nil {
 		return err

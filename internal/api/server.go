@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -8,15 +9,19 @@ import (
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/policy"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/store"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/xdp"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
+const LocalTUIHeader = "X-ServLab-Local-TUI"
+
 type Server struct {
-	Store    *store.Store
-	XDP      *xdp.Manager
-	Fail2Ban *fail2ban.Engine
+	Store     *store.Store
+	XDP       *xdp.Manager
+	Fail2Ban  *fail2ban.Engine
+	AuthToken string
 }
 
 func (s *Server) Handler() http.Handler {
@@ -29,7 +34,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/fail2ban/settings", s.fail2banSettings)
 	mux.HandleFunc("/api/fail2ban/bans", s.fail2banBans)
 	mux.HandleFunc("/api/fail2ban/bans/", s.fail2banBan)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isLocalRequest(r) && r.Header.Get(LocalTUIHeader) == "1" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		provided := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if s.AuthToken == "" || len(provided) != len(s.AuthToken) || subtle.ConstantTimeCompare([]byte(provided), []byte(s.AuthToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			fail(w, http.StatusUnauthorized, "missing or invalid API token")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+func isLocalRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {

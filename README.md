@@ -10,7 +10,9 @@ Dependencies: Go 1.22+, clang/LLVM with BPF target, Linux headers, libbpf header
 cp config.example.yaml config.yaml
 # Set `interface` to the ingress NIC XDP should attach to.
 make build
-sudo ./build/firewall --config config.yaml serve
+# API_TOKEN must already be exported in the shell/virtual environment; no .env is read.
+: "${API_TOKEN:?export API_TOKEN before starting the API}"
+sudo --preserve-env=API_TOKEN ./build/firewall --config config.yaml serve
 ```
 `serve` attaches XDP + TC, starts the Fail2Ban log watcher and serves REST in the foreground. Stop with Ctrl-C or `sudo ./build/firewall --config config.yaml stop`. A fresh database defaults to `input=drop`, `output=allow`, `forwarding=allow`. WARNING: add an allow rule for your management SSH port before enabling input=drop on a remote host.
 
@@ -58,13 +60,20 @@ Example settings update:
 
 ```sh
 curl -X PUT http://127.0.0.1:8080/api/fail2ban/settings \
+  -H "Authorization: Bearer $API_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":true,"threshold":5,"window_seconds":600,"ban_seconds":3600,"ssh_log":"/var/log/auth.log","nginx_log":"/var/log/nginx/access.log","nginx_statuses":[401,403]}'
 ```
 
 Default Fail2Ban settings: enabled; 5 events per source IP within 600 seconds trigger a 3600-second ban; SSH log `/var/log/auth.log`; Nginx log `/var/log/nginx/access.log`; Nginx status codes 401 and 403. This is configurable through TUI/API. The watcher tails new log entries (does not replay old entries at startup), follows file rotation, and persists active IPv4 bans in SQLite. SSH parser recognizes common OpenSSH failed-auth lines; Nginx parser expects a standard access-log format. Ensure the firewall process can read the configured logs (usually run as root or grant read access).
 
-The API binds to `127.0.0.1:8080` by default. Do not expose it without authentication/TLS via a trusted proxy.
+All `/api/*` endpoints require `Authorization: Bearer $API_TOKEN`, including requests from local `curl`. `API_TOKEN` is read directly from the process environment; no `.env` file is loaded. The API refuses to start `serve` if the variable is unset. Export it from your shell/virtual environment, and use `sudo --preserve-env=API_TOKEN` when launching as root. The TUI is the sole exception: it connects to loopback only and sends a local-TUI marker; remote requests cannot use that exception. Do not forward `X-ServLab-Local-TUI` through a reverse proxy. Keep the API bound to `127.0.0.1:8080` unless you need remote clients; if exposed, use TLS at a trusted proxy.
+
+Example authenticated request:
+
+```sh
+curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8080/api/rules
+```
 
 ## Enforcement semantics and limits
 
@@ -80,5 +89,3 @@ The API binds to `127.0.0.1:8080` by default. Do not expose it without authentic
 make build
 make test
 ```
-
-**Licensed under the Apache License, Version 2.0.**

@@ -46,6 +46,10 @@ func Run(args []string) error {
 	mgr := xdp.New(cfg.Interface, cfg.BPFObject, cfg.BPFFSPath, cfg.TCInterfaces)
 	switch args[0] {
 	case "serve":
+		apiToken := strings.TrimSpace(os.Getenv("API_TOKEN"))
+		if apiToken == "" {
+			return fmt.Errorf("API_TOKEN is required for serve; export it in the process environment (no .env file is read)")
+		}
 		if e = mgr.Start(db); e != nil {
 			return e
 		}
@@ -60,7 +64,7 @@ func Run(args []string) error {
 			return e
 		}
 		defer os.Remove(cfg.PIDFile)
-		srv := &http.Server{Addr: cfg.APIAddr, Handler: (&api.Server{Store: db, XDP: mgr, Fail2Ban: f2b}).Handler(), ReadHeaderTimeout: 5 * time.Second}
+		srv := &http.Server{Addr: cfg.APIAddr, Handler: (&api.Server{Store: db, XDP: mgr, Fail2Ban: f2b, AuthToken: apiToken}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			fmt.Printf("ServLab Firewall API on %s; XDP attached to %s\n", cfg.APIAddr, cfg.Interface)
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
