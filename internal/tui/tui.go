@@ -15,31 +15,38 @@ import (
 )
 
 type apiStatus struct {
-	Loaded    bool   `json:"loaded"`
-	Interface string `json:"interface"`
+	Loaded       bool   `json:"loaded"`
+	Interface    string `json:"interface"`
+	TCInterfaces string `json:"tc_interfaces"`
 }
 
 type model struct {
-	base     string
-	client   *http.Client
-	rules    []policy.Rule
-	defaults policy.Defaults
-	status   apiStatus
-	selected int
-	loading  bool
-	formStep int
-	form     policy.Rule
-	input    string
-	adding   bool
-	confirm  bool
-	err      string
-	notice   string
+	base       string
+	client     *http.Client
+	rules      []policy.Rule
+	defaults   policy.Defaults
+	status     apiStatus
+	fail2ban   policy.Fail2BanSettings
+	bans       []policy.Ban
+	editingBan bool
+	unbanMode  bool
+	selected   int
+	loading    bool
+	formStep   int
+	form       policy.Rule
+	input      string
+	adding     bool
+	confirm    bool
+	err        string
+	notice     string
 }
 
 type refreshMsg struct {
 	rules    []policy.Rule
 	defaults policy.Defaults
 	status   apiStatus
+	fail2ban policy.Fail2BanSettings
+	bans     []policy.Ban
 	err      error
 }
 type resultMsg struct {
@@ -74,6 +81,14 @@ func (m model) refresh() tea.Cmd {
 			msg.err = err
 			return msg
 		}
+		if err := m.getJSON("/api/fail2ban/settings", &msg.fail2ban); err != nil {
+			msg.err = err
+			return msg
+		}
+		if err := m.getJSON("/api/fail2ban/bans", &msg.bans); err != nil {
+			msg.err = err
+			return msg
+		}
 		return msg
 	}
 }
@@ -86,7 +101,7 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = msg.err.Error()
 			return m, nil
 		}
-		m.rules, m.defaults, m.status = msg.rules, msg.defaults, msg.status
+		m.rules, m.defaults, m.status, m.fail2ban, m.bans = msg.rules, msg.defaults, msg.status, msg.fail2ban, msg.bans
 		if m.selected >= len(m.rules) {
 			m.selected = len(m.rules) - 1
 		}
@@ -108,6 +123,12 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		key := msg.String()
 		if m.adding {
 			return m, m.updateForm(msg)
+		}
+		if m.editingBan {
+			return m, m.updateBanForm(msg)
+		}
+		if m.unbanMode {
+			return m, m.updateUnbanForm(msg)
 		}
 		if m.confirm {
 			switch key {
@@ -143,6 +164,16 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.loading = true
 			m.err = ""
 			return m, m.refresh()
+		case "u":
+			m.unbanMode = true
+			m.input = ""
+			m.err = ""
+		case "b":
+			m.editingBan = true
+			m.formStep = 0
+			m.input = strconv.FormatBool(m.fail2ban.Enabled)
+			m.err = ""
+			m.notice = ""
 		case "a":
 			m.adding = true
 			m.formStep = 0
@@ -205,6 +236,8 @@ func (m *model) updateForm(msg tea.KeyMsg) tea.Cmd {
 			}
 		case 4:
 			m.form.SourceIP = value
+		case 5:
+			m.form.RateLimit = value
 			if err := m.form.Validate(); err != nil {
 				m.err = err.Error()
 				return nil
@@ -230,6 +263,140 @@ func (m *model) updateForm(msg tea.KeyMsg) tea.Cmd {
 		m.err = ""
 	}
 	return nil
+}
+
+func (m *model) updateBanForm(msg tea.KeyMsg) tea.Cmd {
+	value := strings.TrimSpace(m.input)
+	switch msg.String() {
+	case "esc":
+		m.editingBan = false
+		m.input = ""
+		m.notice = "Fail2Ban settings edit cancelled"
+		return m.refresh()
+	case "enter":
+		switch m.formStep {
+		case 0:
+			v, e := strconv.ParseBool(value)
+			if e != nil {
+				m.err = "Enabled must be true or false"
+				return nil
+			}
+			m.fail2ban.Enabled = v
+			m.input = strconv.Itoa(m.fail2ban.Threshold)
+		case 1:
+			v, e := strconv.Atoi(value)
+			if e != nil {
+				m.err = "Threshold must be an integer"
+				return nil
+			}
+			m.fail2ban.Threshold = v
+			m.input = strconv.Itoa(m.fail2ban.WindowSeconds)
+		case 2:
+			v, e := strconv.Atoi(value)
+			if e != nil {
+				m.err = "Window must be seconds"
+				return nil
+			}
+			m.fail2ban.WindowSeconds = v
+			m.input = strconv.Itoa(m.fail2ban.BanSeconds)
+		case 3:
+			v, e := strconv.Atoi(value)
+			if e != nil {
+				m.err = "Ban duration must be seconds"
+				return nil
+			}
+			m.fail2ban.BanSeconds = v
+			m.input = m.fail2ban.SSHLog
+		case 4:
+			m.fail2ban.SSHLog = value
+			m.input = m.fail2ban.NginxLog
+		case 5:
+			m.fail2ban.NginxLog = value
+			parts := make([]string, len(m.fail2ban.NginxStatuses))
+			for i, v := range m.fail2ban.NginxStatuses {
+				parts[i] = strconv.Itoa(v)
+			}
+			m.input = strings.Join(parts, ",")
+		case 6:
+			statuses := []int{}
+			if value != "" {
+				for _, part := range strings.Split(value, ",") {
+					n, e := strconv.Atoi(strings.TrimSpace(part))
+					if e != nil {
+						m.err = "HTTP codes must be comma-separated numbers"
+						return nil
+					}
+					statuses = append(statuses, n)
+				}
+			}
+			m.fail2ban.NginxStatuses = statuses
+			if err := m.fail2ban.Validate(); err != nil {
+				m.err = err.Error()
+				return nil
+			}
+			m.editingBan = false
+			m.loading = true
+			m.err = ""
+			return m.putJSONCmd("/api/fail2ban/settings", m.fail2ban, "Fail2Ban settings saved")
+		}
+		m.formStep++
+		m.err = ""
+		return nil
+	case "backspace", "ctrl+h":
+		if len(m.input) > 0 {
+			r := []rune(m.input)
+			m.input = string(r[:len(r)-1])
+		}
+		return nil
+	}
+	if msg.Type == tea.KeyRunes {
+		m.input += string(msg.Runes)
+		m.err = ""
+	}
+	return nil
+}
+
+func (m *model) updateUnbanForm(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "esc":
+		m.unbanMode = false
+		m.input = ""
+		return nil
+	case "enter":
+		ip := strings.TrimSpace(m.input)
+		if ip == "" {
+			m.err = "Enter an IPv4 address"
+			return nil
+		}
+		m.unbanMode = false
+		m.loading = true
+		m.err = ""
+		return func() tea.Msg {
+			err := m.request(http.MethodDelete, "/api/fail2ban/bans/"+ip, nil, nil)
+			return resultMsg{notice: "Ban removed for " + ip, err: err}
+		}
+	case "backspace", "ctrl+h":
+		if len(m.input) > 0 {
+			r := []rune(m.input)
+			m.input = string(r[:len(r)-1])
+		}
+		return nil
+	}
+	if msg.Type == tea.KeyRunes {
+		m.input += string(msg.Runes)
+		m.err = ""
+	}
+	return nil
+}
+
+func (m model) putJSONCmd(path string, value any, notice string) tea.Cmd {
+	return func() tea.Msg {
+		b, err := json.Marshal(value)
+		if err == nil {
+			err = m.request(http.MethodPut, path, bytes.NewReader(b), nil)
+		}
+		return resultMsg{notice: notice, err: err}
+	}
 }
 
 func (m model) addRule(rule policy.Rule) tea.Cmd {
@@ -297,13 +464,18 @@ func (m model) View() string {
 	} else {
 		fmt.Fprintf(&b, "XDP: NOT LOADED (interface %s)", m.status.Interface)
 	}
-	fmt.Fprintf(&b, "   API: %s\n", m.base)
-	fmt.Fprintf(&b, "Defaults: input=%s  output=%s  forwarding=%s\n\n", m.defaults.Input, m.defaults.Output, m.defaults.Forwarding)
+	fmt.Fprintf(&b, "\nTC egress: %s\nAPI: %s\n", m.status.TCInterfaces, m.base)
+	fmt.Fprintf(&b, "Defaults: input=%s  output=%s  forwarding=%s\n", m.defaults.Input, m.defaults.Output, m.defaults.Forwarding)
+	f2bState := "OFF"
+	if m.fail2ban.Enabled {
+		f2bState = "ON"
+	}
+	fmt.Fprintf(&b, "Fail2Ban: %s · %d events / %ds → ban %ds · SSH + Nginx · active bans: %d\n\n", f2bState, m.fail2ban.Threshold, m.fail2ban.WindowSeconds, m.fail2ban.BanSeconds, len(m.bans))
 	if m.loading {
 		b.WriteString("Updating…\n")
 	}
-	b.WriteString("ID   GROUP       ACTION  PROTOCOL  PORT   SOURCE IP\n")
-	b.WriteString("----------------------------------------------------\n")
+	b.WriteString("ID   GROUP       ACTION  PROTOCOL  PORT   SOURCE IP          RATE\n")
+	b.WriteString("------------------------------------------------------------------\n")
 	if len(m.rules) == 0 {
 		b.WriteString("(no rules)\n")
 	}
@@ -324,19 +496,42 @@ func (m model) View() string {
 		if src == "" {
 			src = "*"
 		}
-		fmt.Fprintf(&b, "%s%-4d %-11s %-7s %-9s %-6s %s\n", marker, r.ID, r.Group, r.Action, proto, port, src)
+		rate := r.RateLimit
+		if rate == "" {
+			rate = "-"
+		}
+		fmt.Fprintf(&b, "%s%-4d %-11s %-7s %-9s %-6s %-18s %s\n", marker, r.ID, r.Group, r.Action, proto, port, src, rate)
+	}
+	if len(m.bans) > 0 {
+		b.WriteString("\nACTIVE BANS\n")
+		limit := len(m.bans)
+		if limit > 5 {
+			limit = 5
+		}
+		for _, ban := range m.bans[:limit] {
+			fmt.Fprintf(&b, "  %-16s until %s (%s: %s)\n", ban.IP, ban.ExpiresAt.Local().Format("15:04:05"), ban.Source, ban.Reason)
+		}
+		if len(m.bans) > limit {
+			fmt.Fprintf(&b, "  … and %d more\n", len(m.bans)-limit)
+		}
 	}
 	if m.adding {
-		labels := []string{"Group [input/output/forwarding]", "Action [allow/drop]", "Port [blank = any]", "Protocol [tcp/udp/blank]", "Source CIDR [blank = any]"}
-		fmt.Fprintf(&b, "\nAdd rule (%d/5): %s\n> %s\n", m.formStep+1, labels[m.formStep], m.input)
+		labels := []string{"Group [input/output/forwarding]", "Action [allow/drop]", "Port [blank = any]", "Protocol [tcp/udp/blank]", "Source CIDR [blank = any]", "Rate limit [e.g. 10/min; allow rules only]"}
+		fmt.Fprintf(&b, "\nAdd rule (%d/6): %s\n> %s\n", m.formStep+1, labels[m.formStep], m.input)
 		b.WriteString("Enter: next/save · Esc: cancel\n")
+	} else if m.editingBan {
+		labels := []string{"Enabled [true/false]", "Threshold [events]", "Window [seconds]", "Ban duration [seconds]", "SSH auth.log path [blank disables SSH]", "Nginx access.log path [blank disables Nginx]", "Nginx failure status codes [comma-separated, e.g. 401,403]"}
+		fmt.Fprintf(&b, "\nFail2Ban settings (%d/7): %s\n> %s\n", m.formStep+1, labels[m.formStep], m.input)
+		b.WriteString("Enter: next/save · Esc: cancel\n")
+	} else if m.unbanMode {
+		fmt.Fprintf(&b, "\nUnban IPv4 address\n> %s\nEnter: submit · Esc: cancel\n", m.input)
 	} else if m.confirm {
 		if len(m.rules) > 0 {
 			fmt.Fprintf(&b, "\nDelete rule %d? y = confirm, n/Esc = cancel\n", m.rules[m.selected].ID)
 		}
 	} else {
 		b.WriteString("\n↑/↓ or j/k: select  a: add  d: delete  r: refresh  q: quit\n")
-		b.WriteString("i/o/f: toggle input/output/forwarding default (drop ↔ allow)\n")
+		b.WriteString("i/o/f: group defaults · b: Fail2Ban settings · u: unban IPv4\n")
 	}
 	if m.err != "" {
 		fmt.Fprintf(&b, "\nERROR: %s\n", m.err)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/api"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/config"
+	"github.com/MASHINISTPROJECT/servlab-firewall/internal/fail2ban"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/policy"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/store"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/tui"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,18 +43,24 @@ func Run(args []string) error {
 		return e
 	}
 	defer db.Close()
-	mgr := xdp.New(cfg.Interface, cfg.BPFObject, cfg.BPFFSPath)
+	mgr := xdp.New(cfg.Interface, cfg.BPFObject, cfg.BPFFSPath, cfg.TCInterfaces)
 	switch args[0] {
 	case "serve":
 		if e = mgr.Start(db); e != nil {
 			return e
 		}
 		defer mgr.Stop()
+		f2b := fail2ban.New(db, mgr)
+		f2bCtx, cancelF2B := context.WithCancel(context.Background())
+		defer cancelF2B()
+		if e = f2b.Start(f2bCtx); e != nil {
+			return e
+		}
 		if e = writePID(cfg.PIDFile); e != nil {
 			return e
 		}
 		defer os.Remove(cfg.PIDFile)
-		srv := &http.Server{Addr: cfg.APIAddr, Handler: (&api.Server{Store: db, XDP: mgr}).Handler(), ReadHeaderTimeout: 5 * time.Second}
+		srv := &http.Server{Addr: cfg.APIAddr, Handler: (&api.Server{Store: db, XDP: mgr, Fail2Ban: f2b}).Handler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			fmt.Printf("ServLab Firewall API on %s; XDP attached to %s\n", cfg.APIAddr, cfg.Interface)
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -69,6 +77,13 @@ func Run(args []string) error {
 		if e = mgr.Start(db); e != nil {
 			return e
 		}
+		f2b := fail2ban.New(db, mgr)
+		f2bCtx, cancelF2B := context.WithCancel(context.Background())
+		defer cancelF2B()
+		if e = f2b.Start(f2bCtx); e != nil {
+			_ = mgr.Stop()
+			return e
+		}
 		if e = writePID(cfg.PIDFile); e != nil {
 			_ = mgr.Stop()
 			return e
@@ -82,6 +97,9 @@ func Run(args []string) error {
 	case "stop":
 		b, err := os.ReadFile(cfg.PIDFile)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("PID file %q not found: firewall may not be running, or it was started with a different --config; check pid_file in that config", cfg.PIDFile)
+			}
 			return fmt.Errorf("read PID file %s: %w", cfg.PIDFile, err)
 		}
 		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
@@ -95,7 +113,7 @@ func Run(args []string) error {
 		if err = proc.Signal(syscall.SIGTERM); err != nil {
 			return err
 		}
-		fmt.Printf("sent SIGTERM to firewall process %d\\n", pid)
+		fmt.Printf("sent SIGTERM to firewall process %d\n", pid)
 		return nil
 	case "list":
 		rules, e := db.List()
@@ -160,7 +178,10 @@ func writePID(path string) error {
 	if path == "" {
 		return fmt.Errorf("pid_file must be set in config")
 	}
-	return os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\\n"), 0600)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return fmt.Errorf("create PID directory: %w", err)
+	}
+	return os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 }
 
 func usage() error {

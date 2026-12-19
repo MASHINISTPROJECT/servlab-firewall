@@ -3,7 +3,9 @@ package policy
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type Group string
@@ -32,6 +34,68 @@ type Defaults struct {
 	Forwarding Action `json:"forwarding"`
 }
 
+type Fail2BanSettings struct {
+	Enabled       bool   `json:"enabled"`
+	Threshold     int    `json:"threshold"`
+	WindowSeconds int    `json:"window_seconds"`
+	BanSeconds    int    `json:"ban_seconds"`
+	SSHLog        string `json:"ssh_log"`
+	NginxLog      string `json:"nginx_log"`
+	NginxStatuses []int  `json:"nginx_statuses"`
+}
+
+func DefaultFail2BanSettings() Fail2BanSettings {
+	return Fail2BanSettings{Enabled: true, Threshold: 5, WindowSeconds: 600, BanSeconds: 3600, SSHLog: "/var/log/auth.log", NginxLog: "/var/log/nginx/access.log", NginxStatuses: []int{401, 403}}
+}
+func (s Fail2BanSettings) Validate() error {
+	if s.Threshold < 1 || s.Threshold > 100000 {
+		return fmt.Errorf("threshold must be 1..100000")
+	}
+	if s.WindowSeconds < 1 || s.WindowSeconds > 604800 {
+		return fmt.Errorf("window_seconds must be 1..604800")
+	}
+	if s.BanSeconds < 1 || s.BanSeconds > 2592000 {
+		return fmt.Errorf("ban_seconds must be 1..2592000")
+	}
+	for _, code := range s.NginxStatuses {
+		if code < 400 || code > 499 {
+			return fmt.Errorf("nginx_statuses must contain 4xx HTTP codes")
+		}
+	}
+	return nil
+}
+
+type Ban struct {
+	IP        string    `json:"ip"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Source    string    `json:"source"`
+	Reason    string    `json:"reason"`
+}
+
+// ParseRateLimit parses a per-source packet limit such as 10/sec, 20/min or 100/hour.
+func ParseRateLimit(s string) (uint32, uint32, error) {
+	parts := strings.Split(strings.TrimSpace(s), "/")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("rate_limit must look like 10/min or 5/sec")
+	}
+	n, err := strconv.ParseUint(parts[0], 10, 32)
+	if err != nil || n == 0 || n > 1000000 {
+		return 0, 0, fmt.Errorf("rate limit count must be 1..1000000")
+	}
+	var seconds uint32
+	switch parts[1] {
+	case "sec":
+		seconds = 1
+	case "min":
+		seconds = 60
+	case "hour":
+		seconds = 3600
+	default:
+		return 0, 0, fmt.Errorf("rate period must be sec, min, or hour")
+	}
+	return uint32(n), seconds, nil
+}
+
 func (r Rule) Validate() error {
 	if r.Group != Input && r.Group != Output && r.Group != Forwarding {
 		return fmt.Errorf("group must be input, output, or forwarding")
@@ -51,30 +115,13 @@ func (r Rule) Validate() error {
 			return fmt.Errorf("source_ip must be an IPv4 CIDR")
 		}
 	}
-	if r.RateLimit != "" && !validRate(r.RateLimit) {
-		return fmt.Errorf("rate_limit must look like 10/min or 5/sec")
-	}
-	// In the XDP MVP selector and source-CIDR rules are maintained in separate maps;
-	// combining selectors is deliberately rejected to avoid misleading enforcement.
-	if r.SourceIP != "" && (r.Port != nil || r.Protocol != "") {
-		return fmt.Errorf("MVP limitation: source_ip cannot be combined with port/protocol yet")
-	}
 	if r.RateLimit != "" {
-		return fmt.Errorf("rate_limit is modeled in the API but enforcement is not implemented yet")
+		if r.Action != Allow {
+			return fmt.Errorf("rate_limit is supported only on allow rules; excess packets are dropped")
+		}
+		if _, _, err := ParseRateLimit(r.RateLimit); err != nil {
+			return err
+		}
 	}
 	return nil
-}
-func validRate(s string) bool {
-	p := strings.Split(s, "/")
-	if len(p) != 2 {
-		return false
-	}
-	switch p[1] {
-	case "sec", "min", "hour":
-	default:
-		return false
-	}
-	var n int
-	_, e := fmt.Sscanf(p[0], "%d", &n)
-	return e == nil && n > 0
 }

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/MASHINISTPROJECT/servlab-firewall/internal/fail2ban"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/policy"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/store"
 	"github.com/MASHINISTPROJECT/servlab-firewall/internal/xdp"
@@ -13,8 +14,9 @@ import (
 )
 
 type Server struct {
-	Store *store.Store
-	XDP   *xdp.Manager
+	Store    *store.Store
+	XDP      *xdp.Manager
+	Fail2Ban *fail2ban.Engine
 }
 
 func (s *Server) Handler() http.Handler {
@@ -24,6 +26,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/status", s.status)
 	mux.HandleFunc("/api/defaults", s.defaultsAll)
 	mux.HandleFunc("/api/defaults/", s.defaults)
+	mux.HandleFunc("/api/fail2ban/settings", s.fail2banSettings)
+	mux.HandleFunc("/api/fail2ban/bans", s.fail2banBans)
+	mux.HandleFunc("/api/fail2ban/bans/", s.fail2banBan)
 	return mux
 }
 func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +94,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	jsonOut(w, 200, map[string]any{"loaded": s.XDP.Loaded(), "interface": s.XDP.Interface()})
+	jsonOut(w, 200, map[string]any{"loaded": s.XDP.Loaded(), "interface": s.XDP.Interface(), "tc_interfaces": s.XDP.TCInterfaces()})
 }
 func (s *Server) defaultsAll(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -131,6 +136,62 @@ func (s *Server) defaults(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, map[string]string{"group": string(g), "action": string(v.Action)})
 }
+func (s *Server) fail2banSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		v, err := s.Store.Fail2BanSettings()
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		jsonOut(w, 200, v)
+	case http.MethodPut:
+		var v policy.Fail2BanSettings
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&v); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if err := s.Store.SetFail2BanSettings(v); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		jsonOut(w, 200, v)
+	default:
+		w.WriteHeader(405)
+	}
+}
+func (s *Server) fail2banBans(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(405)
+		return
+	}
+	if s.Fail2Ban == nil {
+		fail(w, 503, "Fail2Ban engine is not running")
+		return
+	}
+	jsonOut(w, 200, s.Fail2Ban.Bans())
+}
+func (s *Server) fail2banBan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(405)
+		return
+	}
+	if s.Fail2Ban == nil {
+		fail(w, 503, "Fail2Ban engine is not running")
+		return
+	}
+	ip := strings.TrimPrefix(r.URL.Path, "/api/fail2ban/bans/")
+	if ip == "" || strings.Contains(ip, "/") {
+		fail(w, 400, "invalid IP")
+		return
+	}
+	if err := s.Fail2Ban.Unban(ip); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	w.WriteHeader(204)
+}
+
 func jsonOut(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

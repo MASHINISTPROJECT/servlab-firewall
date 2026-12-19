@@ -1,64 +1,84 @@
 # ServLab Firewall
 
-Go/XDP firewall MVP for Linux 5.10+. Module: `github.com/MASHINISTPROJECT/servlab-firewall`.
+Go firewall for Linux 5.10+ with XDP ingress, TC egress, REST API, SQLite, TUI and log-based Fail2Ban. Module: `github.com/MASHINISTPROJECT/servlab-firewall`.
 
 ## Build and run
 
-Dependencies: Go 1.22+, clang/LLVM with BPF target, Linux headers, libbpf headers (`bpf/bpf_helpers.h`), Linux 5.10+, and root or `CAP_BPF` + `CAP_NET_ADMIN` (XDP attach commonly needs both). The default attach mode is generic/SKB for broader NIC compatibility.
+Dependencies: Go 1.22+, clang/LLVM with BPF target, Linux headers, libbpf headers (`bpf/bpf_helpers.h`), and root or `CAP_BPF` + `CAP_NET_ADMIN`. XDP uses generic/SKB mode. TC egress rules attach through clsact to interfaces selected by `tc_interfaces` (default `all`: active non-loopback interfaces present at startup).
 
 ```sh
 cp config.example.yaml config.yaml
-make bpf
-go build -o firewall ./cmd/firewall
-sudo ./firewall --config config.yaml serve
+# Set `interface` to the ingress NIC XDP should attach to.
+make build
+sudo ./build/firewall --config config.yaml serve
 ```
-`serve` attaches the program and serves REST in the foreground. `start` attaches in foreground without the API. Stop either process with Ctrl-C or `sudo ./firewall --config config.yaml stop`; it signals the PID recorded in `pid_file` and detaches XDP. Rules/defaults are persisted in SQLite. A fresh database defaults to `input=drop`, `output=allow`, `forwarding=allow` (allow corresponds to XDP_PASS). WARNING: input=drop blocks inbound IPv4 TCP/UDP packets unless an allow rule matches; on a remote server, add an allow rule for your management SSH port before starting XDP, or you may lock yourself out.
+`serve` attaches XDP + TC, starts the Fail2Ban log watcher and serves REST in the foreground. Stop with Ctrl-C or `sudo ./build/firewall --config config.yaml stop`. A fresh database defaults to `input=drop`, `output=allow`, `forwarding=allow`. WARNING: add an allow rule for your management SSH port before enabling input=drop on a remote host.
+
+Configuration example:
+
+```yaml
+interface: eth0
+api_addr: 127.0.0.1:8080
+database: ./servlab-firewall.db
+bpf_object: ./build/firewall_xdp.o
+pid_file: /run/servlab-firewall.pid
+tc_interfaces: all # or comma-separated: eth0,ens3
+```
 
 ## Terminal UI
 
-Run the API/XDP service in one terminal, then open the interactive TUI in another:
+Run in a second terminal while `serve` is running:
 
 ```sh
-./firewall --config config.yaml tui
+./build/firewall --config config.yaml tui
 ```
-The TUI manages rules live through the REST API. Use arrows or `j`/`k` to select, `a` to add, `d` then `y` to delete, `r` to refresh, `i`/`o`/`f` to toggle the corresponding default between drop and allow, and `q` to quit. It shows current XDP status, interface, defaults, and rules. Changing `input` to drop can block remote access; keep an allow rule for your SSH port.
+Keys: `↑/↓` or `j/k` select; `a` add rule; `d`, then `y` delete; `r` refresh; `i/o/f` toggle group defaults; `b` edit Fail2Ban settings; `u` enter an IPv4 address to unban; `q` quit the UI (firewall keeps running). Rule add fields include rate limit, e.g. `10/min`. Fail2Ban settings can be edited in the TUI and take effect within about one second.
 
 ## CLI
 
 ```sh
-./firewall --config config.yaml add --group input --port 22 --protocol tcp --action allow
-./firewall --config config.yaml list
-./firewall --config config.yaml del 1
+./build/firewall --config config.yaml add --group input --port 2222 --protocol tcp --action allow --rate-limit 10/min
+./build/firewall --config config.yaml list
+./build/firewall --config config.yaml del 1
 ```
-Rules created via CLI while the API daemon is running are persisted but are not immediately synchronized into its live maps; use the REST API for live changes or restart `serve`.
+For live changes use the REST API or TUI. CLI writes SQLite but does not update a separately running daemon's maps immediately.
 
-## REST
+## REST API
 
 - `GET /api/rules`
-- `POST /api/rules` JSON: `{"group":"input","action":"allow","port":22,"protocol":"tcp"}`
+- `POST /api/rules` JSON: `{"group":"input","action":"allow","port":2222,"protocol":"tcp","rate_limit":"10/min"}`
 - `DELETE /api/rules/{id}`
 - `GET /api/status`
-- `GET /api/defaults`
-- `POST /api/defaults/{group}` JSON: `{"action":"drop"}`
+- `GET /api/defaults`; `POST /api/defaults/{group}` JSON: `{"action":"drop"}`
+- `GET /api/fail2ban/settings`
+- `PUT /api/fail2ban/settings` JSON fields: `enabled`, `threshold`, `window_seconds`, `ban_seconds`, `ssh_log`, `nginx_log`, `nginx_statuses`
+- `GET /api/fail2ban/bans`; `DELETE /api/fail2ban/bans/{ipv4}` manually unbans an address
 
-To change an already-created database live, run `curl -X POST http://127.0.0.1:8080/api/defaults/input -H 'Content-Type: application/json' -d '{"action":"drop"}'`. Fresh databases now start with `input=drop`.
+Example settings update:
 
-API binds to `127.0.0.1:8080` by default. Put it behind an authenticated local proxy before exposing it; authentication/TLS are not included in this prototype.
+```sh
+curl -X PUT http://127.0.0.1:8080/api/fail2ban/settings \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled":true,"threshold":5,"window_seconds":600,"ban_seconds":3600,"ssh_log":"/var/log/auth.log","nginx_log":"/var/log/nginx/access.log","nginx_statuses":[401,403]}'
+```
 
-## Current XDP semantics / limits
+Default Fail2Ban settings: enabled; 5 events per source IP within 600 seconds trigger a 3600-second ban; SSH log `/var/log/auth.log`; Nginx log `/var/log/nginx/access.log`; Nginx status codes 401 and 403. This is configurable through TUI/API. The watcher tails new log entries (does not replay old entries at startup), follows file rotation, and persists active IPv4 bans in SQLite. SSH parser recognizes common OpenSSH failed-auth lines; Nginx parser expects a standard access-log format. Ensure the firewall process can read the configured logs (usually run as root or grant read access).
 
-The first implementation deliberately starts with XDP plus the Go loader, then the SQLite/API/CLI layer. XDP parses Ethernet + IPv4 TCP/UDP and uses a selector hash map and a source-IP LPM trie plus per-group default-action array. Selector rules are checked for exact `(group, protocol, destination port)`, protocol-only, port-only, and wildcard keys. Source CIDR rules use LPM. If independently matching selector and source rules conflict, `drop` wins.
+The API binds to `127.0.0.1:8080` by default. Do not expose it without authentication/TLS via a trusted proxy.
 
-- XDP is ingress-only. At this stage every supported ingress packet is classified as `input`; `output` and `forwarding` default values are stored, but separate egress/forwarding enforcement requires additional attach points (e.g. TC/cgroup) and is not falsely reported as active.
-- Source CIDR cannot yet be combined with port/protocol. `rate_limit` is schema-validated but rate-limit enforcement is not implemented; these combinations are rejected at creation.
-- IPv6, fragments, non-TCP/UDP IP, and malformed/unsupported traffic are passed through. Rule priority/order and duplicate selectors are not yet supported.
-- Use a test VM/network namespace first. An XDP DROP rule can sever remote access.
+## Enforcement semantics and limits
+
+- XDP ingress enforces `input` on the configured `interface`. TC clsact egress enforces `output` for locally generated packets and `forwarding` for routed packets (`ingress_ifindex != 0`). TC attaches to selected interfaces at startup; new interfaces require restart.
+- IPv4 TCP/UDP are parsed. IPv6, fragments, malformed packets, non-IP and other protocols pass through. Source CIDR can be combined with port/protocol; duplicate selector keys are unsupported.
+- `rate_limit` is per source IPv4 for a matching `allow` rule. Example `10/min` permits an initial burst of 10, then refills at 10 packets per minute; excess packets are dropped. Rate limits on `drop` rules are rejected.
+- Fail2Ban is log-driven (SSH auth failures + selected Nginx 4xx responses), not a TCP-SYN counter. Only IPv4 sources are banned; the current BPF parser does not enforce IPv6 bans. Put trusted reverse proxies in mind: Nginx's first access-log field must identify the real client IP, or the proxy IP may be banned.
+- Test in a VM/network namespace first. A DROP policy or Fail2Ban ban can cut off remote access; use console access and allow-list management addresses.
 
 ## Development
 
 ```sh
-make bpf
-go test ./...
+make build
+make test
 ```
 
 **Licensed under the Apache License, Version 2.0.**
