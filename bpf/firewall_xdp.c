@@ -28,6 +28,7 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key,
 struct { __uint(type, BPF_MAP_TYPE_LPM_TRIE); __uint(max_entries, 8192); __uint(map_flags, BPF_F_NO_PREALLOC); __type(key, struct source_key); __type(value, struct rule_value); } source_rules SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 4); __type(key, __u32); __type(value, __u8); } group_defaults SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct rate_key); __type(value, struct rate_value); } rate_states SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_LPM_TRIE); __uint(max_entries, 8192); __uint(map_flags, BPF_F_NO_PREALLOC); __type(key, struct source_key); __type(value, __u8); } whitelist_sources SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_LPM_TRIE); __uint(max_entries, 65536); __uint(map_flags, BPF_F_NO_PREALLOC); __type(key, struct source_key); __type(value, __u64); } banned_sources SEC(".maps");
 
 static __always_inline int rate_exceeded(struct rule_value *rule, __u8 group, __u32 source)
@@ -68,6 +69,13 @@ static __always_inline int rate_exceeded(struct rule_value *rule, __u8 group, __
     return exceeded;
 }
 
+static __always_inline int whitelisted(__u32 source)
+{
+    struct source_key key={.prefixlen=40,.group=0};
+    __builtin_memcpy(key.addr,&source,4);
+    return bpf_map_lookup_elem(&whitelist_sources,&key)!=0;
+}
+
 static __always_inline int banned(__u8 group, __u32 source)
 {
     struct source_key key={.prefixlen=40,.group=group};
@@ -102,6 +110,8 @@ static __always_inline int rule_matches_source(struct rule_value *r,__u32 src)
 
 static __always_inline int decision(__u8 group, __u8 proto, __u16 port, __u32 src)
 {
+    // Whitelisted source CIDRs are trusted across input/output/forwarding and bypass bans.
+    if (whitelisted(src)) return ACTION_ALLOW;
     if (banned(group,src)) return ACTION_DROP;
     struct selector_key sk = {.group=group, .proto=proto, .port=port};
     struct rule_value *r = bpf_map_lookup_elem(&selector_rules, &sk);

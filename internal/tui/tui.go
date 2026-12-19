@@ -23,33 +23,39 @@ type apiStatus struct {
 }
 
 type model struct {
-	base       string
-	client     *http.Client
-	rules      []policy.Rule
-	defaults   policy.Defaults
-	status     apiStatus
-	fail2ban   policy.Fail2BanSettings
-	bans       []policy.Ban
-	editingBan bool
-	unbanMode  bool
-	selected   int
-	loading    bool
-	formStep   int
-	form       policy.Rule
-	input      string
-	adding     bool
-	confirm    bool
-	err        string
-	notice     string
+	base              string
+	client            *http.Client
+	rules             []policy.Rule
+	whitelist         []policy.WhitelistEntry
+	viewWhitelist     bool
+	addingWhitelist   bool
+	confirmWhitelist  bool
+	selectedWhitelist int
+	defaults          policy.Defaults
+	status            apiStatus
+	fail2ban          policy.Fail2BanSettings
+	bans              []policy.Ban
+	editingBan        bool
+	unbanMode         bool
+	selected          int
+	loading           bool
+	formStep          int
+	form              policy.Rule
+	input             string
+	adding            bool
+	confirm           bool
+	err               string
+	notice            string
 }
 
 type refreshMsg struct {
-	rules    []policy.Rule
-	defaults policy.Defaults
-	status   apiStatus
-	fail2ban policy.Fail2BanSettings
-	bans     []policy.Ban
-	err      error
+	rules     []policy.Rule
+	whitelist []policy.WhitelistEntry
+	defaults  policy.Defaults
+	status    apiStatus
+	fail2ban  policy.Fail2BanSettings
+	bans      []policy.Ban
+	err       error
 }
 type resultMsg struct {
 	notice string
@@ -105,6 +111,10 @@ func (m model) refresh() tea.Cmd {
 			msg.err = err
 			return msg
 		}
+		if err := m.getJSON("/api/whitelist", &msg.whitelist); err != nil {
+			msg.err = err
+			return msg
+		}
 		if err := m.getJSON("/api/defaults", &msg.defaults); err != nil {
 			msg.err = err
 			return msg
@@ -133,7 +143,13 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = msg.err.Error()
 			return m, nil
 		}
-		m.rules, m.defaults, m.status, m.fail2ban, m.bans = msg.rules, msg.defaults, msg.status, msg.fail2ban, msg.bans
+		m.rules, m.whitelist, m.defaults, m.status, m.fail2ban, m.bans = msg.rules, msg.whitelist, msg.defaults, msg.status, msg.fail2ban, msg.bans
+		if m.selectedWhitelist >= len(m.whitelist) {
+			m.selectedWhitelist = len(m.whitelist) - 1
+		}
+		if m.selectedWhitelist < 0 {
+			m.selectedWhitelist = 0
+		}
 		if m.selected >= len(m.rules) {
 			m.selected = len(m.rules) - 1
 		}
@@ -153,6 +169,9 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.refresh()
 	case tea.KeyMsg:
 		key := msg.String()
+		if m.addingWhitelist {
+			return m, m.updateWhitelistForm(msg)
+		}
 		if m.adding {
 			return m, m.updateForm(msg)
 		}
@@ -185,11 +204,19 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 		case "up", "k":
-			if m.selected > 0 {
+			if m.viewWhitelist {
+				if m.selectedWhitelist > 0 {
+					m.selectedWhitelist--
+				}
+			} else if m.selected > 0 {
 				m.selected--
 			}
 		case "down", "j":
-			if m.selected < len(m.rules)-1 {
+			if m.viewWhitelist {
+				if m.selectedWhitelist < len(m.whitelist)-1 {
+					m.selectedWhitelist++
+				}
+			} else if m.selected < len(m.rules)-1 {
 				m.selected++
 			}
 		case "r":
@@ -207,14 +234,28 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = ""
 			m.notice = ""
 		case "a":
+			if m.viewWhitelist {
+				m.addingWhitelist = true
+				m.input = ""
+				m.err = ""
+				return m, nil
+			}
 			m.adding = true
 			m.formStep = 0
 			m.form = policy.Rule{Group: policy.Input, Action: policy.Allow}
 			m.input = ""
 			m.err = ""
 			m.notice = ""
+		case "w":
+			m.viewWhitelist = !m.viewWhitelist
+		case "x":
+			if m.viewWhitelist && len(m.whitelist) > 0 && m.selectedWhitelist < len(m.whitelist) {
+				id := m.whitelist[m.selectedWhitelist].ID
+				m.loading = true
+				return m, m.deleteWhitelist(id)
+			}
 		case "d":
-			if len(m.rules) > 0 {
+			if !m.viewWhitelist && len(m.rules) > 0 {
 				m.confirm = true
 				m.notice = ""
 			}
@@ -227,6 +268,46 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *model) updateWhitelistForm(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "esc":
+		m.addingWhitelist = false
+		m.input = ""
+		return nil
+	case "enter":
+		cidr := strings.TrimSpace(m.input)
+		if cidr == "" {
+			m.err = "Enter IPv4 address or CIDR"
+			return nil
+		}
+		m.addingWhitelist = false
+		m.loading = true
+		m.err = ""
+		return func() tea.Msg {
+			err := m.postJSON("/api/whitelist", policy.WhitelistEntry{CIDR: cidr})
+			return resultMsg{notice: "Whitelist entry added (full bypass)", err: err}
+		}
+	case "backspace", "ctrl+h":
+		if len(m.input) > 0 {
+			r := []rune(m.input)
+			m.input = string(r[:len(r)-1])
+		}
+		return nil
+	}
+	if msg.Type == tea.KeyRunes {
+		m.input += string(msg.Runes)
+		m.err = ""
+	}
+	return nil
+}
+
+func (m model) deleteWhitelist(id int64) tea.Cmd {
+	return func() tea.Msg {
+		err := m.request(http.MethodDelete, fmt.Sprintf("/api/whitelist/%d", id), nil, nil)
+		return resultMsg{notice: fmt.Sprintf("Whitelist entry %d removed", id), err: err}
+	}
 }
 
 func (m *model) updateForm(msg tea.KeyMsg) tea.Cmd {
@@ -507,35 +588,49 @@ func (m model) View() string {
 	if m.loading {
 		b.WriteString("Updating…\n")
 	}
-	b.WriteString("ID   GROUP       ACTION  PROTOCOL  PORT   SOURCE IP          RATE\n")
-	b.WriteString("------------------------------------------------------------------\n")
-	if len(m.rules) == 0 {
-		b.WriteString("(no rules)\n")
+	if m.viewWhitelist {
+		b.WriteString("WHITELIST — FULL BYPASS (sources bypass bans and all firewall groups)\n")
+		if len(m.whitelist) == 0 {
+			b.WriteString("(no whitelist entries)\n")
+		}
+		for i, e := range m.whitelist {
+			marker := "  "
+			if i == m.selectedWhitelist {
+				marker = "> "
+			}
+			fmt.Fprintf(&b, "%s%-20s %s\n", marker, e.CIDR, e.Comment)
+		}
+	} else {
+		b.WriteString("ID   GROUP       ACTION  PROTOCOL  PORT   SOURCE IP          RATE\n")
+		b.WriteString("------------------------------------------------------------------\n")
+		if len(m.rules) == 0 {
+			b.WriteString("(no rules)\n")
+		}
+		for i, r := range m.rules {
+			marker := "  "
+			if i == m.selected {
+				marker = "> "
+			}
+			proto := r.Protocol
+			if proto == "" {
+				proto = "*"
+			}
+			port := "*"
+			if r.Port != nil {
+				port = strconv.Itoa(*r.Port)
+			}
+			src := r.SourceIP
+			if src == "" {
+				src = "*"
+			}
+			rate := r.RateLimit
+			if rate == "" {
+				rate = "-"
+			}
+			fmt.Fprintf(&b, "%s%-4d %-11s %-7s %-9s %-6s %-18s %s\n", marker, r.ID, r.Group, r.Action, proto, port, src, rate)
+		}
 	}
-	for i, r := range m.rules {
-		marker := "  "
-		if i == m.selected {
-			marker = "> "
-		}
-		proto := r.Protocol
-		if proto == "" {
-			proto = "*"
-		}
-		port := "*"
-		if r.Port != nil {
-			port = strconv.Itoa(*r.Port)
-		}
-		src := r.SourceIP
-		if src == "" {
-			src = "*"
-		}
-		rate := r.RateLimit
-		if rate == "" {
-			rate = "-"
-		}
-		fmt.Fprintf(&b, "%s%-4d %-11s %-7s %-9s %-6s %-18s %s\n", marker, r.ID, r.Group, r.Action, proto, port, src, rate)
-	}
-	if len(m.bans) > 0 {
+	if len(m.bans) > 0 && !m.viewWhitelist {
 		b.WriteString("\nACTIVE BANS\n")
 		limit := len(m.bans)
 		if limit > 5 {
@@ -548,7 +643,9 @@ func (m model) View() string {
 			fmt.Fprintf(&b, "  … and %d more\n", len(m.bans)-limit)
 		}
 	}
-	if m.adding {
+	if m.addingWhitelist {
+		fmt.Fprintf(&b, "\nAdd whitelist IPv4/CIDR (FULL BYPASS)\n> %s\nEnter: save · Esc: cancel\n", m.input)
+	} else if m.adding {
 		labels := []string{"Group [input/output/forwarding]", "Action [allow/drop]", "Port [blank = any]", "Protocol [tcp/udp/blank]", "Source CIDR [blank = any]", "Rate limit [e.g. 10/min; allow rules only]"}
 		fmt.Fprintf(&b, "\nAdd rule (%d/6): %s\n> %s\n", m.formStep+1, labels[m.formStep], m.input)
 		b.WriteString("Enter: next/save · Esc: cancel\n")

@@ -28,6 +28,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/rules", s.rules)
 	mux.HandleFunc("/api/rules/", s.rule)
+	mux.HandleFunc("/api/whitelist", s.whitelist)
+	mux.HandleFunc("/api/whitelist/", s.whitelistEntry)
 	mux.HandleFunc("/api/status", s.status)
 	mux.HandleFunc("/api/defaults", s.defaultsAll)
 	mux.HandleFunc("/api/defaults/", s.defaults)
@@ -114,6 +116,61 @@ func (s *Server) rule(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(204)
 }
+func (s *Server) whitelist(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		v, err := s.Store.ListWhitelist()
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		jsonOut(w, 200, v)
+	case http.MethodPost:
+		var v policy.WhitelistEntry
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&v); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		v, err := s.Store.AddWhitelist(v)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if err = s.XDP.Sync(s.Store); err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		jsonOut(w, 201, v)
+	default:
+		w.WriteHeader(405)
+	}
+}
+func (s *Server) whitelistEntry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(405)
+		return
+	}
+	raw := strings.TrimPrefix(r.URL.Path, "/api/whitelist/")
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id < 1 {
+		fail(w, 400, "invalid whitelist id")
+		return
+	}
+	if err = s.Store.DeleteWhitelist(id); errors.Is(err, sql.ErrNoRows) {
+		fail(w, 404, "whitelist entry not found")
+		return
+	}
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if err = s.XDP.Sync(s.Store); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	w.WriteHeader(204)
+}
+
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(405)

@@ -111,6 +111,9 @@ func (e *Engine) tick() {
 }
 func (e *Engine) record(ip netip.Addr, source, reason string, s policy.Fail2BanSettings) {
 	ip = ip.Unmap()
+	if trusted, err := e.store.IsWhitelisted(ip); err != nil || trusted {
+		return
+	}
 	if !ip.Is4() {
 		return
 	}

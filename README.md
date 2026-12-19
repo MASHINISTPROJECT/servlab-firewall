@@ -50,6 +50,9 @@ For live changes use the REST API or TUI. CLI writes SQLite but does not update 
 - `GET /api/rules`
 - `POST /api/rules` JSON: `{"group":"input","action":"allow","port":2222,"protocol":"tcp","rate_limit":"10/min"}`
 - `DELETE /api/rules/{id}`
+- `GET /api/whitelist`
+- `POST /api/whitelist` JSON: `{"cidr":"192.0.2.10/32","comment":"management host"}`
+- `DELETE /api/whitelist/{id}`
 - `GET /api/status`
 - `GET /api/defaults`; `POST /api/defaults/{group}` JSON: `{"action":"drop"}`
 - `GET /api/fail2ban/settings`
@@ -80,6 +83,7 @@ curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8080/api/rules
 - XDP ingress enforces `input` on the configured `interface`. TC clsact egress enforces `output` for locally generated packets and `forwarding` for routed packets (`ingress_ifindex != 0`). TC attaches to selected interfaces at startup; new interfaces require restart.
 - IPv4 TCP/UDP are parsed. IPv6, fragments, malformed packets, non-IP and other protocols pass through. Source CIDR can be combined with port/protocol; duplicate selector keys are unsupported.
 - `rate_limit` is per source IPv4 for a matching `allow` rule. Example `10/min` permits an initial burst of 10, then refills at 10 packets per minute; excess packets are dropped. Rate limits on `drop` rules are rejected.
+- Whitelist entries are persisted in SQLite and apply as a **full bypass**: a matching source IPv4 skips bans and all input/output/forwarding rules (including rate limits). Manage entries in the TUI with `w` to open the whitelist, `a` to add an address/CIDR, and `x` to remove the selected entry. This grants broad trust: a mistaken or overly broad CIDR can disable firewall protection for those sources; verify every entry carefully.
 - Fail2Ban is log-driven (SSH auth failures + selected Nginx 4xx responses), not a TCP-SYN counter. Only IPv4 sources are banned; the current BPF parser does not enforce IPv6 bans. Put trusted reverse proxies in mind: Nginx's first access-log field must identify the real client IP, or the proxy IP may be banned.
 - Test in a VM/network namespace first. A DROP policy or Fail2Ban ban can cut off remote access; use console access and allow-list management addresses.
 

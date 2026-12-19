@@ -18,7 +18,7 @@ func Open(path string) (*Store, error) {
 		return nil, e
 	}
 	s := &Store{db}
-	_, e = db.Exec(`CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT, group_name TEXT NOT NULL, action TEXT NOT NULL, port INTEGER, protocol TEXT NOT NULL DEFAULT '', source_ip TEXT NOT NULL DEFAULT '', rate_limit TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS defaults(group_name TEXT PRIMARY KEY, action TEXT NOT NULL); INSERT OR IGNORE INTO defaults VALUES ('input','drop'),('output','allow'),('forwarding','allow'); CREATE TABLE IF NOT EXISTS fail2ban_settings(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, threshold INTEGER NOT NULL, window_seconds INTEGER NOT NULL, ban_seconds INTEGER NOT NULL, ssh_log TEXT NOT NULL, nginx_log TEXT NOT NULL, nginx_statuses TEXT NOT NULL); INSERT OR IGNORE INTO fail2ban_settings VALUES (1,1,5,600,3600,'/var/log/auth.log','/var/log/nginx/access.log','[401,403]'); CREATE TABLE IF NOT EXISTS bans(ip TEXT PRIMARY KEY, expires_ns INTEGER NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL);`)
+	_, e = db.Exec(`CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT, group_name TEXT NOT NULL, action TEXT NOT NULL, port INTEGER, protocol TEXT NOT NULL DEFAULT '', source_ip TEXT NOT NULL DEFAULT '', rate_limit TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS defaults(group_name TEXT PRIMARY KEY, action TEXT NOT NULL); INSERT OR IGNORE INTO defaults VALUES ('input','drop'),('output','allow'),('forwarding','allow'); CREATE TABLE IF NOT EXISTS fail2ban_settings(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, threshold INTEGER NOT NULL, window_seconds INTEGER NOT NULL, ban_seconds INTEGER NOT NULL, ssh_log TEXT NOT NULL, nginx_log TEXT NOT NULL, nginx_statuses TEXT NOT NULL); INSERT OR IGNORE INTO fail2ban_settings VALUES (1,1,5,600,3600,'/var/log/auth.log','/var/log/nginx/access.log','[401,403]'); CREATE TABLE IF NOT EXISTS bans(ip TEXT PRIMARY KEY, expires_ns INTEGER NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL); CREATE TABLE IF NOT EXISTS whitelist_entries(id INTEGER PRIMARY KEY AUTOINCREMENT, cidr TEXT NOT NULL UNIQUE, comment TEXT NOT NULL DEFAULT '');`)
 	if e != nil {
 		db.Close()
 		return nil, e
@@ -181,4 +181,62 @@ func (s *Store) DeleteBan(ip string) error {
 func (s *Store) PurgeExpiredBans(now time.Time) error {
 	_, err := s.db.Exec(`DELETE FROM bans WHERE expires_ns<=?`, now.UnixNano())
 	return err
+}
+
+func (s *Store) ListWhitelist() ([]policy.WhitelistEntry, error) {
+	rows, err := s.db.Query(`SELECT id,cidr,comment FROM whitelist_entries ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []policy.WhitelistEntry{}
+	for rows.Next() {
+		var v policy.WhitelistEntry
+		if err = rows.Scan(&v.ID, &v.CIDR, &v.Comment); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+func (s *Store) AddWhitelist(v policy.WhitelistEntry) (policy.WhitelistEntry, error) {
+	var err error
+	v, err = v.Normalize()
+	if err != nil {
+		return v, err
+	}
+	res, err := s.db.Exec(`INSERT INTO whitelist_entries(cidr,comment) VALUES(?,?)`, v.CIDR, v.Comment)
+	if err != nil {
+		return v, err
+	}
+	v.ID, err = res.LastInsertId()
+	return v, err
+}
+func (s *Store) DeleteWhitelist(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM whitelist_entries WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+func (s *Store) IsWhitelisted(addr netip.Addr) (bool, error) {
+	if !addr.IsValid() || !addr.Is4() {
+		return false, nil
+	}
+	entries, err := s.ListWhitelist()
+	if err != nil {
+		return false, err
+	}
+	addr = addr.Unmap()
+	for _, v := range entries {
+		p, e := netip.ParsePrefix(v.CIDR)
+		if e == nil && p.Contains(addr) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

@@ -165,7 +165,7 @@ func (m *Manager) Sync(s *store.Store) error {
 	if err != nil {
 		return err
 	}
-	sm, im, dm := m.coll.Maps["selector_rules"], m.coll.Maps["source_rules"], m.coll.Maps["group_defaults"]
+	sm, im, dm, wm := m.coll.Maps["selector_rules"], m.coll.Maps["source_rules"], m.coll.Maps["group_defaults"], m.coll.Maps["whitelist_sources"]
 	var sk selectorKey
 	var rv ruleValue
 	it := sm.Iterate()
@@ -186,6 +186,21 @@ func (m *Manager) Sync(s *store.Store) error {
 	}
 	if err = it2.Err(); err != nil {
 		return err
+	}
+	var wk sourceKey
+	var wv uint8
+	var oldWhitelist []sourceKey
+	wit := wm.Iterate()
+	for wit.Next(&wk, &wv) {
+		oldWhitelist = append(oldWhitelist, wk)
+	}
+	if err = wit.Err(); err != nil {
+		return err
+	}
+	for _, key := range oldWhitelist {
+		if err = wm.Delete(&key); err != nil {
+			return err
+		}
 	}
 	for _, r := range rules {
 		count, window := uint32(0), uint32(0)
@@ -239,6 +254,23 @@ func (m *Manager) Sync(s *store.Store) error {
 		k := uint32(i)
 		if err = dm.Put(k, v); err != nil {
 			return err
+		}
+	}
+	whitelist, err := s.ListWhitelist()
+	if err != nil {
+		return err
+	}
+	for _, entry := range whitelist {
+		p, e := netip.ParsePrefix(entry.CIDR)
+		if e != nil {
+			return e
+		}
+		p = p.Masked()
+		addr := p.Addr().As4()
+		key := sourceKey{PrefixLen: uint32(8 + p.Bits()), Group: 0, Addr: addr}
+		v := uint8(1)
+		if err = wm.Put(key, v); err != nil {
+			return fmt.Errorf("whitelist %s: %w", entry.CIDR, err)
 		}
 	}
 	return nil
